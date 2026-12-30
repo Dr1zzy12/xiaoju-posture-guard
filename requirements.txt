@@ -1,0 +1,8 @@
+# Python 3.10 ~ 3.15 最小依赖（配合 mediapipe --no-deps，省去无用的 matplotlib）
+numpy
+opencv-python-headless
+PyQt6
+absl-py~=2.3
+flatbuffers~=25.9
+sounddevice~=0.5
+certifi
