@@ -1,16 +1,9 @@
-"""
-PostureGuard v3 深度专注检测引擎（供桌宠小橘 XiaoJu v2 集成调用）
-包含：
-  - MediaPipe Face Landmarker + Google Pose Landmarker Lite 混合离线检测器
-  - 「四角安全区 + 坏坐姿亲身示范」个性化阈值解算
-  - 运动门控、往椅背后靠豁免、蓄水池计时、冷静期、全屏应用自动暂停
-  - Dorso 式极简渐进柔暗全屏遮罩 & 四角引导校准浮层 & Win32 全局热键
-"""
+"""小橘第三版 · 采集、设备生命周期与桌面适配。"""
 
+import posture_core as core
 import ctypes
 from ctypes import wintypes
 from datetime import date
-import gc
 import json
 import math
 import os
@@ -35,7 +28,6 @@ except ModuleNotFoundError:
     sys.modules["matplotlib.pyplot"] = _mpl_plt
 
 import mediapipe as mp
-import numpy as np
 from PyQt6.QtCore import (
     QAbstractNativeEventFilter,
     QEasingCurve,
@@ -61,53 +53,8 @@ from PyQt6.QtWidgets import QApplication, QWidget
 # ==================== 基础配置 ====================
 APP_NAME = "XiaoJu_PostureGuard_v2"
 CAMERA_INDEX = 0
-DETECT_FPS = 3.0                 # 后台 3Hz 低功耗检测
-PREVIEW_WIDTH = 420
-
-PITCH_DOWN_EXTRA_DEG = 12.0
-PITCH_UP_EXTRA_DEG = 18.0
-YAW_TURN_EXTRA_DEG = 18.0
-
-SENSITIVITY_PRESETS = {
-    "low": {
-        "label": "低（极简防打扰）",
-        "bad_blend": 0.80,
-        "min_nose_margin": 0.055,
-        "min_eye_ratio": 1.22,
-        "min_neck_drop": 0.22,
-        "shoulder_extra_deg": 12.5,
-        "stage1_seconds": 15.0,
-        "stage2_seconds": 30.0,
-        "cooldown_seconds": 25.0,
-    },
-    "medium": {
-        "label": "中（深度专注推荐）",
-        "bad_blend": 0.65,
-        "min_nose_margin": 0.040,
-        "min_eye_ratio": 1.16,
-        "min_neck_drop": 0.16,
-        "shoulder_extra_deg": 9.5,
-        "stage1_seconds": 10.0,
-        "stage2_seconds": 20.0,
-        "cooldown_seconds": 15.0,
-    },
-    "high": {
-        "label": "高（积极纠姿）",
-        "bad_blend": 0.48,
-        "min_nose_margin": 0.030,
-        "min_eye_ratio": 1.12,
-        "min_neck_drop": 0.12,
-        "shoulder_extra_deg": 7.5,
-        "stage1_seconds": 6.0,
-        "stage2_seconds": 12.0,
-        "cooldown_seconds": 10.0,
-    },
-}
-
-EMA_ALPHA = 0.42
-MOTION_GATE_THRESHOLD = 0.024
-LEAN_BACK_EYE_FACTOR = 0.93
-
+PREVIEW_WIDTH = 440
+SENSITIVITY_PRESETS = core.PRESETS
 MAX_FULL_DIM_ALPHA = 0.60
 STAGE1_FADE_MS = 1800
 STAGE2_FADE_MS = 4000
@@ -116,45 +63,16 @@ RECOVERY_FADE_MS = 480
 POSE_VISIBILITY_THRESHOLD = 0.55
 
 BASE_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = BASE_DIR / "xiaoju_config.json"
-STATS_PATH = BASE_DIR / "xiaoju_stats.json"
+DATA_DIR = Path(os.environ["LOCALAPPDATA"]) / "XiaoJu"
+CONFIG_PATH = DATA_DIR / "xiaoju_config.json"
+STATS_PATH = DATA_DIR / "xiaoju_stats.json"
 FACE_MODEL_PATH = BASE_DIR / "face_landmarker.task"
 POSE_MODEL_PATH = BASE_DIR / "pose_landmarker_lite.task"
-LEGACY_V3_CONFIG_PATH = BASE_DIR / "posture_config_v3.json"
-
 IDX_NOSE_TIP = 1
-IDX_CHIN = 152
 IDX_RIGHT_EYE_OUTER = 33
 IDX_LEFT_EYE_OUTER = 263
-IDX_RIGHT_MOUTH = 61
-IDX_LEFT_MOUTH = 291
-
-POSE_LEFT_EAR = 7
-POSE_RIGHT_EAR = 8
 POSE_LEFT_SHOULDER = 11
 POSE_RIGHT_SHOULDER = 12
-
-MODEL_POINTS_3D = np.array(
-    [
-        (0.0, 0.0, 0.0),
-        (0.0, 63.6, 12.5),
-        (-43.3, -32.7, 26.0),
-        (43.3, -32.7, 26.0),
-        (-28.9, 28.9, 24.1),
-        (28.9, 28.9, 24.1),
-    ],
-    dtype=np.float64,
-)
-
-POSE_PNP_IDS = (
-    IDX_NOSE_TIP,
-    IDX_CHIN,
-    IDX_RIGHT_EYE_OUTER,
-    IDX_LEFT_EYE_OUTER,
-    IDX_RIGHT_MOUTH,
-    IDX_LEFT_MOUTH,
-)
-
 WM_HOTKEY = 0x0312
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
@@ -215,14 +133,19 @@ def show_already_running_notice() -> None:
     if sys.platform == "win32":
         try:
             user32 = ctypes.windll.user32
-            user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_uint]
+            user32.MessageBoxW.argtypes = [
+                wintypes.HWND,
+                wintypes.LPCWSTR,
+                wintypes.LPCWSTR,
+                ctypes.c_uint,
+            ]
             user32.MessageBoxW.restype = ctypes.c_int
             MB_OK = 0x00000000
             MB_ICONINFORMATION = 0x00000040
             MB_TOPMOST = 0x00040000
             user32.MessageBoxW(
                 None,
-                "小橘已经在后台运行啦！\n请查看任务栏右下角的托盘图标或屏幕上的小橘。",
+                "小橘已经在后台运行啦！\n若要切换到第五版，请先右键托盘小橘，点击退出，再启动第三版。",
                 "小橘体态守护",
                 MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
             )
@@ -259,9 +182,13 @@ def apply_win32_window_flags(hwnd: int, click_through: bool = True) -> None:
 
     ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
     if click_through:
-        new_style = ex_style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+        new_style = (
+            ex_style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+        )
     else:
-        new_style = (ex_style | WS_EX_LAYERED | WS_EX_TOOLWINDOW) & ~WS_EX_TRANSPARENT & ~WS_EX_NOACTIVATE
+        new_style = (
+            (ex_style | WS_EX_LAYERED | WS_EX_TOOLWINDOW) & ~WS_EX_TRANSPARENT & ~WS_EX_NOACTIVATE
+        )
 
     user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
 
@@ -405,25 +332,21 @@ def set_autostart_enabled(enabled: bool, target_script: Path | None = None) -> b
 
 
 def load_config() -> dict:
-    """加载小橘配置；首次启动时若存在 PostureGuard_v3 校准记录，自动继承。"""
     default_cfg = {
         "sensitivity": "medium",
         "auto_pause_fullscreen": True,
-        "enable_screen_dim": True,      # True=小橘+柔暗遮罩联动；False=纯小橘提醒不压暗屏幕
-        "pet_scale": 2,                 # 默认 2× (64px)，小巧不挡工作区；可选 2 / 3 / 4
-        "pet_walk_enabled": True,       # 待机时允许在任务栏上慢悠悠散步
-        "pet_auto_life": True,          # 待机时偶尔舔爪/打哈欠/伸懒腰
-        "pet_click_through": False,     # 鼠标穿透小橘（默认可点击撸猫和拖动）
-        "pet_x_ratio": 0.86,            # 默认停靠在屏幕右下角偏左（任务栏上方）
+        "enable_screen_dim": True,  # True=小橘+柔暗遮罩联动；False=纯小橘提醒不压暗屏幕
+        "pet_scale": 2,  # 默认 2× (64px)，小巧不挡工作区；可选 2 / 3 / 4
+        "pet_walk_enabled": True,  # 待机时允许在任务栏上慢悠悠散步
+        "pet_auto_life": True,  # 待机时偶尔舔爪/打哈欠/伸懒腰
+        "pet_click_through": False,  # 鼠标穿透小橘（默认可点击撸猫和拖动）
+        "pet_x_ratio": 0.86,  # 默认停靠在屏幕右下角偏左（任务栏上方）
         "profile": None,
+        "chime": True,
+        "volume": 35,
     }
 
     source_path = CONFIG_PATH if CONFIG_PATH.exists() else None
-    imported_legacy = False
-    if source_path is None and LEGACY_V3_CONFIG_PATH.exists():
-        source_path = LEGACY_V3_CONFIG_PATH
-        imported_legacy = True
-
     if source_path is None:
         return default_cfg
 
@@ -443,16 +366,18 @@ def load_config() -> dict:
         x_ratio = float(data.get("pet_x_ratio", 0.86))
         cfg["pet_x_ratio"] = max(0.02, min(0.96, x_ratio))
 
+        cfg["chime"]=bool(data.get("chime",True))
+        if isinstance(data.get("volume"),(float,int)):
+            cfg["volume"]=max(5,min(100,int(data["volume"])))
         profile = data.get("profile")
-        if isinstance(profile, dict) and "safe_nose_y_max" in profile and "safe_eye_dist_max" in profile:
-            cleaned, fixed = sanitize_profile(profile)
-            cfg["profile"] = cleaned
-            if imported_legacy or fixed:
-                if imported_legacy:
-                    safe_log("已自动继承 PostureGuard v3 的四角双态校准数据。")
-                if fixed:
-                    safe_log("检测到历史校准数据中的异常坏坐姿项，已自动清洗并回退默认安全余量。")
-                save_config(cfg)
+        cfg["profile"] = profile if core.valid(profile) else None
+        cfg["custom"] = {
+            k: float(v)
+            for k, v in data.get("custom", {}).items()
+            if k in core.RULES
+            and isinstance(v, (float, int))
+            and core.RULES[k][3] <= v <= core.RULES[k][4]
+        }
         return cfg
     except Exception:
         return default_cfg
@@ -460,154 +385,14 @@ def load_config() -> dict:
 
 def save_config(cfg: dict) -> None:
     try:
-        CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        CONFIG_PATH.parent.mkdir(exist_ok=True)
+        tmp = CONFIG_PATH.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps(cfg, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8"
+        )
+        tmp.replace(CONFIG_PATH)
     except Exception as exc:
         safe_log(f"保存配置失败：{exc}")
-
-
-def sanitize_profile(profile: dict) -> tuple[dict, bool]:
-    """
-    校验并清洗校准档案里的坏坐姿样本：
-    若某项坏坐姿样本反而比安全区更好（如示范时坐太直或来不及弯腰），清空该项使其回退默认安全余量。
-    返回 (清洗后的 profile, 是否有异常被清洗)。
-    """
-    cleaned = dict(profile)
-    changed = False
-
-    safe_nose_max = float(cleaned["safe_nose_y_max"])
-    safe_eye_max = float(cleaned["safe_eye_dist_max"])
-    safe_neck_min = cleaned.get("safe_neck_ratio_min")
-
-    bad_nose = cleaned.get("bad_nose_y")
-    if bad_nose is not None and float(bad_nose) < safe_nose_max + 0.015:
-        cleaned["bad_nose_y"] = None
-        changed = True
-
-    bad_eye = cleaned.get("bad_eye_dist")
-    if bad_eye is not None and float(bad_eye) < safe_eye_max * 1.05:
-        cleaned["bad_eye_dist"] = None
-        changed = True
-
-    bad_neck = cleaned.get("bad_neck_ratio")
-    if bad_neck is not None:
-        if safe_neck_min is None or float(safe_neck_min) <= 0.05 or float(bad_neck) > float(safe_neck_min) * 0.94:
-            cleaned["bad_neck_ratio"] = None
-            changed = True
-
-    return cleaned, changed
-
-
-def build_calibrated_profile(safe_samples: list[dict], bad_samples: list[dict]) -> tuple[dict, bool, str]:
-    """
-    从四角安全采样 + 坏坐姿亲身示范构建个人校准档案，并严格校验坏示范合理性。
-    返回: (profile, bad_demo_valid, warning_note)
-    """
-    safe_pose = [s["pose"] for s in safe_samples if s.get("pose") is not None]
-    safe_necks = [p["neck_ratio"] for p in safe_pose if p.get("neck_ratio") is not None]
-    bad_pose = [s["pose"] for s in bad_samples if s.get("pose") is not None]
-    bad_necks = [p["neck_ratio"] for p in bad_pose if p.get("neck_ratio") is not None]
-
-    raw_profile = {
-        "safe_nose_y_max": float(np.percentile([s["nose_y"] for s in safe_samples], 95)),
-        "safe_nose_y_min": float(np.percentile([s["nose_y"] for s in safe_samples], 10)),
-        "safe_eye_dist_max": float(np.percentile([s["eye_dist"] for s in safe_samples], 95)),
-        "safe_eye_dist_min": float(np.percentile([s["eye_dist"] for s in safe_samples], 10)),
-        "safe_pitch_min": float(np.percentile([s["pitch"] for s in safe_samples], 5)),
-        "safe_pitch_max": float(np.percentile([s["pitch"] for s in safe_samples], 95)),
-        "safe_yaw_min": float(np.percentile([s["yaw"] for s in safe_samples], 5)),
-        "safe_yaw_max": float(np.percentile([s["yaw"] for s in safe_samples], 95)),
-        "safe_shoulder_min": (
-            float(np.percentile([p["shoulder_angle"] for p in safe_pose], 5))
-            if len(safe_pose) >= 2
-            else None
-        ),
-        "safe_shoulder_max": (
-            float(np.percentile([p["shoulder_angle"] for p in safe_pose], 95))
-            if len(safe_pose) >= 2
-            else None
-        ),
-        "safe_neck_ratio_min": (
-            float(np.percentile(safe_necks, 10)) if len(safe_necks) >= 2 else None
-        ),
-        "bad_nose_y": float(np.median([s["nose_y"] for s in bad_samples])) if bad_samples else None,
-        "bad_eye_dist": float(np.median([s["eye_dist"] for s in bad_samples])) if bad_samples else None,
-        "bad_neck_ratio": float(np.median(bad_necks)) if bad_necks else None,
-    }
-
-    profile, _ = sanitize_profile(raw_profile)
-    valid_axes = []
-    if profile["bad_nose_y"] is not None:
-        valid_axes.append("塌腰")
-    if profile["bad_eye_dist"] is not None:
-        valid_axes.append("凑近")
-    if profile["bad_neck_ratio"] is not None:
-        valid_axes.append("缩脖")
-
-    if valid_axes:
-        return profile, True, f"已学习你的专属坏坐姿底线（{'/'.join(valid_axes)}）"
-    return (
-        profile,
-        False,
-        "第 2 步未检测到明显瘫坐/凑近，已保留四角安全区并暂用默认安全余量",
-    )
-
-
-def compute_personal_thresholds(profile: dict, preset: dict) -> dict:
-    k = preset["bad_blend"]
-
-    safe_nose_max = float(profile["safe_nose_y_max"])
-    raw_bad_nose = profile.get("bad_nose_y")
-    bad_nose = float(raw_bad_nose) if raw_bad_nose is not None else (safe_nose_max + preset["min_nose_margin"])
-    nose_span = max(0.0, bad_nose - safe_nose_max)
-    nose_margin = max(preset["min_nose_margin"], nose_span * k)
-    nose_y_limit = safe_nose_max + nose_margin
-
-    safe_eye_max = float(profile["safe_eye_dist_max"])
-    safe_eye_min = float(profile.get("safe_eye_dist_min", safe_eye_max * 0.85))
-    raw_bad_eye = profile.get("bad_eye_dist")
-    bad_eye = float(raw_bad_eye) if raw_bad_eye is not None else (safe_eye_max * preset["min_eye_ratio"])
-    eye_span = max(0.0, bad_eye - safe_eye_max)
-    eye_margin = max(safe_eye_max * (preset["min_eye_ratio"] - 1.0), eye_span * k)
-    eye_dist_limit = safe_eye_max + eye_margin
-
-    sh_min = profile.get("safe_shoulder_min")
-    sh_max = profile.get("safe_shoulder_max")
-    sh_extra = preset["shoulder_extra_deg"]
-
-    neck_min = profile.get("safe_neck_ratio_min")
-    bad_neck = profile.get("bad_neck_ratio")
-    neck_limit = None
-    if neck_min is not None and neck_min > 0.05:
-        neck_span = max(0.0, (neck_min - float(bad_neck))) if bad_neck is not None else 0.0
-        neck_margin = max(neck_min * preset["min_neck_drop"], neck_span * k)
-        neck_limit = max(0.05, neck_min - neck_margin)
-
-    return {
-        "nose_y_limit": nose_y_limit,
-        "eye_dist_limit": eye_dist_limit,
-        "lean_back_eye_limit": safe_eye_min * LEAN_BACK_EYE_FACTOR,
-        "pitch_min": float(profile["safe_pitch_min"]) - PITCH_DOWN_EXTRA_DEG,
-        "pitch_max": float(profile["safe_pitch_max"]) + PITCH_UP_EXTRA_DEG,
-        "yaw_min": float(profile["safe_yaw_min"]) - YAW_TURN_EXTRA_DEG,
-        "yaw_max": float(profile["safe_yaw_max"]) + YAW_TURN_EXTRA_DEG,
-        "shoulder_min": (float(sh_min) - sh_extra) if sh_min is not None else None,
-        "shoulder_max": (float(sh_max) + sh_extra) if sh_max is not None else None,
-        "neck_ratio_limit": neck_limit,
-    }
-
-
-def format_xiaoju_bubble_reason(reasons: list[str]) -> str:
-    """将检测原因映射为小橘风格的拟人化提醒台词（与 preview.html 一致）。"""
-    if not reasons:
-        return "小橘提醒你：注意坐姿呀～"
-    first = reasons[0]
-    mapping = {
-        "凑太近/探颈": "小橘提醒你：离屏幕太近啦！",
-        "塌腰/下沉": "小橘提醒你：腰塌下去咯，挺起来～",
-        "高低肩/歪坐": "小橘提醒你：肩膀歪啦，摆正一下！",
-        "缩脖/乌龟颈": "小橘提醒你：别缩脖子呀，抬头！",
-    }
-    return mapping.get(first, f"小橘提醒你：{first}")
 
 
 class DailyStatsStore:
@@ -668,9 +453,9 @@ class DailyStatsStore:
             self._rollover_if_needed()
             total = self._good_sec + self._bad_sec
             if total < 5.0:
-                return f"今日良好坐姿：统计中（提醒 {self._reminders} 次）"
+                return f"今天已提醒 {self._reminders} 次"
             ratio = int(round((self._good_sec / total) * 100))
-            return f"今日良好坐姿：{ratio}%（提醒 {self._reminders} 次）"
+            return f"今天坐好 {ratio}% 的时间  ·  提醒 {self._reminders} 次"
 
     def _save_unlocked(self) -> None:
         try:
@@ -680,7 +465,9 @@ class DailyStatsStore:
                 "bad_seconds": round(self._bad_sec, 1),
                 "reminders": self._reminders,
             }
-            self._path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            self._path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
             self._dirty = False
             self._last_save = time.monotonic()
         except Exception:
@@ -696,6 +483,8 @@ class HybridPostureDetector:
     """MediaPipe Face Landmarker + Google Pose Landmarker Lite 混合离线引擎。"""
 
     def __init__(self) -> None:
+        self._last_center = None
+        self._retry_at = 0.0
         self._face_mode = ""
         self._face = None
         self._pose = None
@@ -717,7 +506,7 @@ class HybridPostureDetector:
 
             self._face_mode = "face_landmarker"
             face_opts = mp_vision.FaceLandmarkerOptions(
-                base_options=mp_python.BaseOptions(model_asset_path=str(FACE_MODEL_PATH)),
+                base_options=mp_python.BaseOptions(model_asset_buffer=FACE_MODEL_PATH.read_bytes()),
                 running_mode=mp_vision.RunningMode.IMAGE,
                 num_faces=1,
                 min_face_detection_confidence=0.5,
@@ -732,7 +521,9 @@ class HybridPostureDetector:
                 from mediapipe.tasks.python import vision as mp_vision
 
                 pose_opts = mp_vision.PoseLandmarkerOptions(
-                    base_options=mp_python.BaseOptions(model_asset_path=str(POSE_MODEL_PATH)),
+                    base_options=mp_python.BaseOptions(
+                        model_asset_buffer=POSE_MODEL_PATH.read_bytes()
+                    ),
                     running_mode=mp_vision.RunningMode.IMAGE,
                     num_poses=1,
                     min_pose_detection_confidence=0.5,
@@ -750,47 +541,6 @@ class HybridPostureDetector:
         return self._pose is not None
 
     @staticmethod
-    def _estimate_head_pose(landmarks, width: int, height: int):
-        image_points = np.array(
-            [(landmarks[idx].x * width, landmarks[idx].y * height) for idx in POSE_PNP_IDS],
-            dtype=np.float64,
-        )
-        focal_length = float(width)
-        camera_matrix = np.array(
-            [
-                [focal_length, 0.0, width / 2.0],
-                [0.0, focal_length, height / 2.0],
-                [0.0, 0.0, 1.0],
-            ],
-            dtype=np.float64,
-        )
-        dist_coeffs = np.zeros((4, 1), dtype=np.float64)
-        rvec_init = np.zeros((3, 1), dtype=np.float64)
-        tvec_init = np.array([[0.0], [0.0], [500.0]], dtype=np.float64)
-
-        success, rvec, tvec = cv2.solvePnP(
-            MODEL_POINTS_3D,
-            image_points,
-            camera_matrix,
-            dist_coeffs,
-            rvec_init,
-            tvec_init,
-            useExtrinsicGuess=True,
-            flags=cv2.SOLVEPNP_ITERATIVE,
-        )
-        if not success or tvec[2, 0] <= 0:
-            return None, None
-
-        rot_mat, _ = cv2.Rodrigues(rvec)
-        fx = float(-rot_mat[0, 2])
-        fy = float(-rot_mat[1, 2])
-        fz = float(-rot_mat[2, 2])
-
-        pitch_deg = math.degrees(math.atan2(-fy, math.hypot(fx, fz)))
-        yaw_deg = math.degrees(math.atan2(fx, -fz))
-        return pitch_deg, yaw_deg
-
-    @staticmethod
     def _lm_visible(lm) -> bool:
         vis = getattr(lm, "visibility", 1.0)
         pres = getattr(lm, "presence", 1.0)
@@ -806,12 +556,26 @@ class HybridPostureDetector:
         )
 
     def _detect_pose_metrics(self, mp_image, width: int, height: int):
+        self._anchor = None
+        self._body_present = False
         if self._pose is None:
             return None
         res = self._pose.detect(mp_image)
         if not res.pose_landmarks:
             return None
         pose_lms = res.pose_landmarks[0]
+
+        # A subset can establish presence but cannot supply a reliable shoulder slope.
+        seen = {i for i in (0, 2, 5, 7, 8, 11, 12, 13, 14, 23, 24) if self._lm_visible(pose_lms[i])}
+        head = seen & {0, 2, 5, 7, 8}
+        torso = seen & {11, 12, 13, 14, 23, 24}
+        self._body_present = (
+            len(head) >= 3
+            or (len(head) >= 2 and len(torso) >= 1)
+            or (len(torso) >= 3 and bool(torso & {11, 12}))
+        )
+        if 0 in head and len(head) >= 2:
+            self._anchor = (pose_lms[0].x, pose_lms[0].y)
 
         sh_l = pose_lms[POSE_LEFT_SHOULDER]
         sh_r = pose_lms[POSE_RIGHT_SHOULDER]
@@ -831,71 +595,73 @@ class HybridPostureDetector:
         shoulder_angle_deg = math.degrees(math.atan2(dy, dx))
         shoulder_mid_y = (left_pt[1] + right_pt[1]) * 0.5
 
-        ear_l = pose_lms[POSE_LEFT_EAR]
-        ear_r = pose_lms[POSE_RIGHT_EAR]
-        ear_ys = []
-        if self._lm_visible(ear_l):
-            ear_ys.append(ear_l.y * height)
-        if self._lm_visible(ear_r):
-            ear_ys.append(ear_r.y * height)
+        return dict(
+            width=shoulder_width / width,
+            cx=(left_pt[0] + right_pt[0]) / (2 * width),
+            cy=shoulder_mid_y / width,
+            tilt=shoulder_angle_deg,
+            line=(tuple(map(int, left_pt)), tuple(map(int, right_pt))),
+        )
 
-        neck_ratio = None
-        if ear_ys:
-            ear_mid_y = sum(ear_ys) / len(ear_ys)
-            neck_height = shoulder_mid_y - ear_mid_y
-            if neck_height > 5.0:
-                neck_ratio = float(neck_height / shoulder_width)
-
-        return {
-            "shoulder_angle": float(shoulder_angle_deg),
-            "neck_ratio": neck_ratio,
-            "sh_left_px": (int(left_pt[0]), int(left_pt[1])),
-            "sh_right_px": (int(right_pt[0]), int(right_pt[1])),
-        }
+    def _find_face(self, rgb, image=None):
+        if self._face_mode == "face_mesh":
+            faces = self._face.process(rgb).multi_face_landmarks
+            return faces[0].landmark if faces else None
+        if image is None:
+            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        faces = self._face.detect(image).face_landmarks
+        return faces[0] if faces else None
 
     def detect(self, bgr_frame):
         h, w = bgr_frame.shape[:2]
         rgb = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
-        mp_image = None
-        face_lms = None
+        image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        pose = self._detect_pose_metrics(image, w, h)
+        lm = self._find_face(rgb, image)
+        x0 = y0 = 0
+        rw, rh = w, h
+        now = time.monotonic()
+        if lm is None and now >= self._retry_at:
+            # Only a search hint is retained. All landmark positions must come from this frame.
+            self._retry_at = now + 0.25
+            if self._anchor:
+                cx, cy = self._anchor
+            elif self._last_center and now - self._last_center[2] < 3:
+                cx, cy, _ = self._last_center
+            elif pose:
+                cx, cy = pose["cx"], pose["cy"] * w / h - 0.38 * pose["width"] * w / h
+            else:
+                cx, cy = 0.5, 0.58
+            rw, rh = int(w * 0.62), int(h * 0.74)
+            x0 = max(0, min(w - rw, int(cx * w - rw / 2)))
+            y0 = max(0, min(h - rh, int(cy * h - rh / 2)))
+            lm = self._find_face(rgb[y0 : y0 + rh, x0 : x0 + rw].copy())
+        face = None
+        if lm:
 
-        if self._face_mode == "face_mesh":
-            rgb.flags.writeable = False
-            res = self._face.process(rgb)
-            if res.multi_face_landmarks:
-                face_lms = res.multi_face_landmarks[0].landmark
-        else:
-            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-            res = self._face.detect(mp_image)
-            if res.face_landmarks:
-                face_lms = res.face_landmarks[0]
+            def point(i):
+                return x0 + lm[i].x * rw, y0 + lm[i].y * rh
 
-        if not face_lms:
+            a, b = sorted((point(IDX_RIGHT_EYE_OUTER), point(IDX_LEFT_EYE_OUTER)))
+            eye = math.dist(a, b)
+            head = math.dist(point(10), point(152))
+            x, y = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
+            if eye > 12 and head > 20 and 0 <= x < w and 0 <= y < h:
+                self._retry_at = 0.0
+                self._last_center = (x / w, y / h, now)
+                face = dict(
+                    size=math.sqrt(eye * head) / w,
+                    x=x / w,
+                    y=y / w,
+                    roll=math.degrees(math.atan2(b[1] - a[1], b[0] - a[0])),
+                    turn=(point(IDX_NOSE_TIP)[0] - x) / eye,
+                    line=(tuple(map(int, a)), tuple(map(int, b))),
+                )
+        if not (face or pose or self._body_present):
             return None
-
-        pitch_deg, yaw_deg = self._estimate_head_pose(face_lms, w, h)
-        if pitch_deg is None:
-            return None
-
-        nose = face_lms[IDX_NOSE_TIP]
-        eye_r = face_lms[IDX_RIGHT_EYE_OUTER]
-        eye_l = face_lms[IDX_LEFT_EYE_OUTER]
-
-        if mp_image is None and self._pose is not None:
-            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-        pose_data = self._detect_pose_metrics(mp_image, w, h) if mp_image is not None else None
-
-        return {
-            "nose_x": float(nose.x),
-            "nose_y": float(nose.y),
-            "eye_dist": float(math.hypot((eye_l.x - eye_r.x) * w, (eye_l.y - eye_r.y) * h)),
-            "pitch": float(pitch_deg),
-            "yaw": float(yaw_deg),
-            "nose_px": (int(nose.x * w), int(nose.y * h)),
-            "eye_r_px": (int(eye_r.x * w), int(eye_r.y * h)),
-            "eye_l_px": (int(eye_l.x * w), int(eye_l.y * h)),
-            "pose": pose_data,
-        }
+        return dict(
+            face=face, pose=pose, present=self._body_present, reacquired=bool(face and rw != w)
+        )
 
     def close(self) -> None:
         if self._face is not None:
@@ -976,7 +742,9 @@ class DorsoPostureOverlay(QWidget):
                 self.hide()
                 return
             self._anim.stop()
-            duration = max(120, min(RECOVERY_FADE_MS, int(RECOVERY_FADE_MS * (current_val / 2.0) + 120)))
+            duration = max(
+                120, min(RECOVERY_FADE_MS, int(RECOVERY_FADE_MS * (current_val / 2.0) + 120))
+            )
             self._anim.setDuration(min(RECOVERY_FADE_MS, duration))
             self._anim.setStartValue(current_val)
             self._anim.setEndValue(0.0)
@@ -1020,10 +788,26 @@ class DorsoPostureOverlay(QWidget):
             r, g, b = 42, 34, 26
 
             for grad_rect, p1, p2 in (
-                ((p_rect.left(), p_rect.top(), p_rect.width(), band), (0, p_rect.top()), (0, p_rect.top() + band)),
-                ((p_rect.left(), p_rect.bottom() - band, p_rect.width(), band), (0, p_rect.bottom()), (0, p_rect.bottom() - band)),
-                ((p_rect.left(), p_rect.top(), band, p_rect.height()), (p_rect.left(), 0), (p_rect.left() + band, 0)),
-                ((p_rect.right() - band, p_rect.top(), band, p_rect.height()), (p_rect.right(), 0), (p_rect.right() - band, 0)),
+                (
+                    (p_rect.left(), p_rect.top(), p_rect.width(), band),
+                    (0, p_rect.top()),
+                    (0, p_rect.top() + band),
+                ),
+                (
+                    (p_rect.left(), p_rect.bottom() - band, p_rect.width(), band),
+                    (0, p_rect.bottom()),
+                    (0, p_rect.bottom() - band),
+                ),
+                (
+                    (p_rect.left(), p_rect.top(), band, p_rect.height()),
+                    (p_rect.left(), 0),
+                    (p_rect.left() + band, 0),
+                ),
+                (
+                    (p_rect.right() - band, p_rect.top(), band, p_rect.height()),
+                    (p_rect.right(), 0),
+                    (p_rect.right() - band, 0),
+                ),
             ):
                 lg = QLinearGradient(float(p1[0]), float(p1[1]), float(p2[0]), float(p2[1]))
                 lg.setColorAt(0.0, QColor(r, g, b, edge_alpha))
@@ -1045,13 +829,13 @@ class DorsoPostureOverlay(QWidget):
             if text_alpha > 12:
                 painter.setPen(QColor(220, 228, 240, text_alpha))
                 painter.setFont(QFont("Microsoft YaHei UI", 12))
-                hint = f"轻轻坐直即可恢复 · {self._reason_text}" if self._reason_text else "轻轻坐直即可恢复"
+                hint = self._reason_text or "换个舒服的姿势吧～"
                 bottom_box = QRectF(p_rect.left(), p_rect.bottom() - 68, p_rect.width(), 36)
                 painter.drawText(bottom_box, Qt.AlignmentFlag.AlignCenter, hint)
 
 
 class CalibrationGuideOverlay(QWidget):
-    """「四角安全区 + 坏坐姿亲身示范」全屏引导浮层（鼠标穿透，不抢焦点）。"""
+    """快捷操作提示浮层（鼠标穿透，不抢焦点）。"""
 
     def __init__(self) -> None:
         super().__init__()
@@ -1204,7 +988,10 @@ class Win32HotkeyFilter(QAbstractNativeEventFilter):
         self._registered_ids.clear()
 
     def nativeEventFilter(self, event_type, message):
-        if sys.platform == "win32" and event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+        if sys.platform == "win32" and event_type in (
+            b"windows_generic_MSG",
+            b"windows_dispatcher_MSG",
+        ):
             try:
                 msg = wintypes.MSG.from_address(int(message))
                 if msg.message == WM_HOTKEY:
@@ -1229,6 +1016,7 @@ class PostureWorker(QThread):
     status_changed = pyqtSignal(str, str)
     stats_updated = pyqtSignal(str)
     calibration_finished = pyqtSignal(bool, str)
+    strong_reminder = pyqtSignal()
     profile_updated = pyqtSignal(dict)
     error_occurred = pyqtSignal(str)
 
@@ -1247,10 +1035,24 @@ class PostureWorker(QThread):
         self._sensitivity = initial_cfg["sensitivity"]
         self._profile = initial_cfg["profile"]
 
-        self._cal_phase = "idle"
-        self._safe_samples = []
-        self._bad_samples = []
-        self._finalize_cal = False
+        self._request = 0
+        self._calibrating = False
+        self._custom = initial_cfg.get("custom", {}).copy()
+
+    metrics_ready = pyqtSignal(dict)
+
+    def calibrate(self, enabled=True):
+        with self._lock:
+            self._request += 1
+            self._calibrating = enabled
+            if enabled:
+                self._snooze_until = 0
+                self._manual_paused = False
+        self._wake_event.set()
+
+    def update_limits(self, custom):
+        with self._lock:
+            self._custom = custom.copy()
 
     def set_manual_paused(self, paused: bool) -> None:
         with self._lock:
@@ -1258,6 +1060,10 @@ class PostureWorker(QThread):
             if not paused:
                 self._snooze_until = 0.0
         self._wake_event.set()
+
+    def is_snoozing(self):
+        with self._lock:
+            return self._snooze_until > time.monotonic()
 
     def snooze_for(self, minutes: int) -> None:
         with self._lock:
@@ -1274,23 +1080,6 @@ class PostureWorker(QThread):
     def set_auto_pause_fullscreen(self, enabled: bool) -> None:
         with self._lock:
             self._auto_pause_fullscreen = enabled
-        self._wake_event.set()
-
-    def set_calibration_phase(self, phase: str) -> None:
-        with self._lock:
-            if phase == "safe":
-                self._manual_paused = False
-                self._snooze_until = 0.0
-                self._safe_samples = []
-                self._bad_samples = []
-                self._finalize_cal = False
-            self._cal_phase = phase
-        self._wake_event.set()
-
-    def finalize_calibration(self) -> None:
-        with self._lock:
-            self._cal_phase = "idle"
-            self._finalize_cal = True
         self._wake_event.set()
 
     def set_sensitivity(self, level: str) -> None:
@@ -1341,374 +1130,174 @@ class PostureWorker(QThread):
             last_emitted[0] = (code, text)
             self.status_changed.emit(code, text)
 
-    def _emit_pet(self, mode: str, bubble_msg: str, dim_stage: int, hide_pet: bool, last_pet: list) -> None:
+    def _emit_pet(
+        self, mode: str, bubble_msg: str, dim_stage: int, hide_pet: bool, last_pet: list
+    ) -> None:
         payload = (mode, bubble_msg, dim_stage, hide_pet)
         if last_pet[0] != payload:
             last_pet[0] = payload
             self.pet_state_changed.emit(mode, bubble_msg, dim_stage, hide_pet)
 
-    def run(self) -> None:
-        detector = None
-        cap = None
+    def run(self):
+        cap = detector = monitor = cal = None
+        last_status, last_pet = [None], [None]
+        revision = -1
+        options = None
+        next_stats = 0
+
+        def status(code, msg):
+            self._emit_status(code, msg, last_status)
+
+        def pet(mode="good", msg="", stage=0, hide=False):
+            self._emit_pet(mode, msg, stage, hide, last_pet)
+
+        def disconnect(reason, failure=False, hide=False):
+            nonlocal cap, monitor, cal
+            self._release_camera(cap)
+            cap = monitor = cal = None
+            pet("sleep", hide=hide)
+            status("error" if failure else "paused", reason)
+            self._wake_event.wait(1 if failure else 0.6)
 
         try:
             detector = HybridPostureDetector()
-        except Exception as exc:
-            self.error_occurred.emit(str(exc))
-            return
-
-        detect_interval = 1.0 / DETECT_FPS
-        last_detect_time = 0.0
-        last_stats_emit = 0.0
-        latest_data = None
-        prev_raw_pos = None
-
-        smoothed = {}
-        bad_dwell_sec = 0.0
-        away_sec = 0.0
-        good_streak = 0
-        cooldown_until = 0.0
-        current_dim_stage = 0
-        ui_state = "NORMAL"
-        ui_detail = ""
-        last_emitted_status = [None]
-        last_pet_state = [None]
-
-        safe_log("小橘 · 深度专注体态守护线程已启动。")
-
-        try:
+            if not detector.has_pose_engine:
+                raise RuntimeError("双肩模型未加载，请检查 pose_landmarker_lite.task")
             while True:
-                now = time.monotonic()
+                self._wake_event.clear()
+                start = time.monotonic()
                 with self._lock:
-                    running = self._running
-                    manual_paused = self._manual_paused
-                    snooze_until = self._snooze_until
-                    auto_fs = self._auto_pause_fullscreen
-                    cal_phase = self._cal_phase
-                    finalize_cal = self._finalize_cal
-                    preview_enabled = self._preview_enabled
-                    sensitivity_key = self._sensitivity
-                    profile = dict(self._profile) if self._profile else None
-
-                if not running:
-                    break
-
-                if finalize_cal:
-                    with self._lock:
-                        self._finalize_cal = False
-                        safe_s = list(self._safe_samples)
-                        bad_s = list(self._bad_samples)
-
-                    if len(safe_s) >= 3:
-                        new_profile, bad_valid, note = build_calibrated_profile(safe_s, bad_s)
-
-                        with self._lock:
-                            self._profile = new_profile
-                        profile = new_profile
-                        smoothed.clear()
-                        bad_dwell_sec = 0.0
-                        good_streak = 0
-                        cooldown_until = 0.0
-                        current_dim_stage = 0
-                        self.profile_updated.emit(new_profile)
-                        self._emit_pet(
-                            "praise",
-                            "校准好啦，小橘开始守护你～" if bad_valid else "安全区记好啦，小橘先按默认余量守护～",
-                            0,
-                            False,
-                            last_pet_state,
-                        )
-
-                        mode_tip = "Face+Pose 双引擎" if new_profile["safe_shoulder_min"] is not None else "纯 Face 模式"
-                        safe_log(f"校准完成（{mode_tip}，bad_valid={bad_valid}）：{note}")
-                        self.calibration_finished.emit(bad_valid, f"{note}（{mode_tip}）")
-                        self._emit_status("normal", f"小橘守护中（{mode_tip}）", last_emitted_status)
-                    else:
-                        self._emit_pet("good", "", 0, False, last_pet_state)
-                        self.calibration_finished.emit(False, "校准失败：未采集到足够正脸画面，请调整光线后重试")
+                    if not self._running:
+                        break
+                    manual = self._manual_paused
+                    left = self._snooze_until - start
+                    auto = self._auto_pause_fullscreen
+                    preview = self._preview_enabled
+                    level = self._sensitivity
+                    custom = self._custom.copy()
+                    request = self._request
+                    calibrating = self._calibrating
+                if manual or left > 0:
+                    disconnect(
+                        "暂停中 · 摄像头关闭"
+                        if manual
+                        else f"暂休 {math.ceil(left / 60)} 分钟 · 摄像头关闭"
+                    )
                     continue
-
-                pause_reason = ""
-                hide_pet_now = False
-                if cal_phase == "idle":
-                    if manual_paused:
-                        pause_reason = "已暂停（小橘睡觉中，摄像头已关闭）"
-                    elif snooze_until > now:
-                        mins_left = max(1, math.ceil((snooze_until - now) / 60.0))
-                        pause_reason = f"暂休中（剩 {mins_left} 分钟，摄像头已关闭）"
-                    elif snooze_until > 0.0:
-                        with self._lock:
-                            self._snooze_until = 0.0
-                        safe_log("暂休结束，小橘醒来继续守护。")
-                    elif auto_fs and is_fullscreen_app_active():
-                        pause_reason = "全屏应用自动休眠（摄像头已关闭）"
-                        hide_pet_now = True
-
-                if pause_reason:
-                    if cap is not None:
-                        self._release_camera(cap)
-                        cap = None
-                        gc.collect()
-                        safe_log(pause_reason)
-                    current_dim_stage = 0
-                    bad_dwell_sec = 0.0
-                    smoothed.clear()
-                    self._emit_pet("sleep", "", 0, hide_pet_now, last_pet_state)
-                    self._emit_status("paused", pause_reason, last_emitted_status)
-                    self._wake_event.clear()
-                    self._wake_event.wait(timeout=1.0)
+                if auto and is_fullscreen_app_active():
+                    disconnect("全屏暂停 · 摄像头关闭", hide=True)
                     continue
-
                 if cap is None:
                     cap = self._open_camera(CAMERA_INDEX)
                     if not cap.isOpened():
-                        self._release_camera(cap)
-                        cap = None
-                        self._emit_pet("sleep", "", 0, False, last_pet_state)
-                        self._emit_status("error", "摄像头被占用或打开失败，小橘先打个盹...", last_emitted_status)
-                        self._wake_event.clear()
-                        self._wake_event.wait(timeout=2.0)
+                        disconnect("无法打开摄像头，请检查权限和占用，正在重试", True)
                         continue
-                    safe_log("摄像头已连接。")
-                    for _ in range(2):
-                        cap.grab()
-
-                frame = self._read_fresh_frame(cap, flush=(not preview_enabled and cal_phase == "idle"))
+                frame = self._read_fresh_frame(cap, flush=not preview)
                 if frame is None:
-                    self._release_camera(cap)
-                    cap = None
-                    self._wake_event.clear()
-                    self._wake_event.wait(timeout=0.5)
+                    disconnect("暂时收不到画面，正在重连", True)
                     continue
-
+                data = detector.detect(frame)
+                m = core.measure(data)
                 now = time.monotonic()
-                active_interval = 0.20 if cal_phase in ("safe", "bad") else detect_interval
-
-                if now - last_detect_time >= active_interval:
-                    dt = now - last_detect_time if last_detect_time > 0 else active_interval
-                    last_detect_time = now
-
-                    if cal_phase != "idle":
-                        current_dim_stage = 0
-                        bad_dwell_sec = 0.0
-                        ui_state = "CALIBRATING"
-                        self._emit_pet("calibrating", "", 0, False, last_pet_state)
-                        if cal_phase in ("safe", "bad"):
-                            sample = detector.detect(frame)
-                            if sample is not None and sample["eye_dist"] > 1.0:
-                                latest_data = sample
-                                with self._lock:
-                                    if cal_phase == "safe":
-                                        self._safe_samples.append(sample)
-                                    else:
-                                        self._bad_samples.append(sample)
-                        self._emit_status("warning", "正在进行四角+双态校准...", last_emitted_status)
-                    else:
-                        latest_data = detector.detect(frame)
-                        preset = SENSITIVITY_PRESETS[sensitivity_key]
-
-                        if profile is None:
-                            ui_state = "UNCALIBRATED"
-                            self._emit_pet("good", "", 0, False, last_pet_state)
-                            self._emit_status("warning", "等待首次校准（Ctrl+Alt+C）", last_emitted_status)
-                        elif latest_data is None:
-                            ui_state = "NO_FACE"
-                            away_sec += dt
-                            bad_dwell_sec = max(0.0, bad_dwell_sec - 3.0 * dt)
-                            prev_raw_pos = None
-                            smoothed.clear()
-                            current_dim_stage = 0
-                            # 离开座位超过 15 秒，小橘自动打盹（sleep + Zzz）
-                            pet_away_mode = "sleep" if away_sec >= 15.0 else "good"
-                            self._emit_pet(pet_away_mode, "", 0, False, last_pet_state)
-                            self._emit_status("normal", "主人暂离，小橘休息中", last_emitted_status)
-                        else:
-                            away_sec = 0.0
-                            cur_pos = (latest_data["nose_x"], latest_data["nose_y"], latest_data["eye_dist"])
-                            is_moving = False
-                            if prev_raw_pos is not None:
-                                move_xy = math.hypot(cur_pos[0] - prev_raw_pos[0], cur_pos[1] - prev_raw_pos[1])
-                                move_z = abs(cur_pos[2] - prev_raw_pos[2]) / max(20.0, profile["safe_eye_dist_max"])
-                                is_moving = (move_xy + move_z * 0.6) > MOTION_GATE_THRESHOLD
-                            prev_raw_pos = cur_pos
-
-                            def _ema(key: str, raw_val: float) -> float:
-                                prev = smoothed.get(key)
-                                val = raw_val if prev is None else (EMA_ALPHA * raw_val + (1.0 - EMA_ALPHA) * prev)
-                                smoothed[key] = val
-                                return val
-
-                            s_nose_y = _ema("nose_y", latest_data["nose_y"])
-                            s_eye_dist = _ema("eye_dist", latest_data["eye_dist"])
-                            s_pitch = _ema("pitch", latest_data["pitch"])
-                            s_yaw = _ema("yaw", latest_data["yaw"])
-
-                            th = compute_personal_thresholds(profile, preset)
-                            not_looking = (
-                                s_pitch < th["pitch_min"]
-                                or s_pitch > th["pitch_max"]
-                                or s_yaw < th["yaw_min"]
-                                or s_yaw > th["yaw_max"]
-                            )
-
-                            if not_looking:
-                                ui_state = "NOT_LOOKING"
-                                bad_dwell_sec = max(0.0, bad_dwell_sec - 4.0 * dt)
-                                current_dim_stage = 0
-                                self._emit_pet("good", "", 0, False, last_pet_state)
-                                self._emit_status("normal", "非看屏状态（暂停预警）", last_emitted_status)
-                            elif now < cooldown_until:
-                                ui_state = "COOLDOWN"
-                                bad_dwell_sec = 0.0
-                                self._stats.add_duration(True, dt)
-                                mode_tag = "Face+Pose" if latest_data["pose"] is not None else "纯Face"
-                                self._emit_status("normal", f"小橘守护中（{mode_tag}）", last_emitted_status)
-                            else:
-                                leaning_back = s_eye_dist < th["lean_back_eye_limit"]
-
-                                reasons = []
-                                if s_eye_dist > th["eye_dist_limit"]:
-                                    reasons.append("凑太近/探颈")
-                                if (not leaning_back) and (s_nose_y > th["nose_y_limit"]):
-                                    reasons.append("塌腰/下沉")
-
-                                pose_info = latest_data["pose"]
-                                if pose_info is not None:
-                                    s_sh = _ema("shoulder_angle", pose_info["shoulder_angle"])
-                                    if th["shoulder_min"] is not None and th["shoulder_max"] is not None:
-                                        if s_sh < th["shoulder_min"] or s_sh > th["shoulder_max"]:
-                                            reasons.append("高低肩/歪坐")
-
-                                    raw_neck = pose_info.get("neck_ratio")
-                                    if raw_neck is not None and th["neck_ratio_limit"] is not None:
-                                        s_neck = _ema("neck_ratio", raw_neck)
-                                        if (not leaning_back) and (s_neck < th["neck_ratio_limit"]):
-                                            reasons.append("缩脖/乌龟颈")
-
-                                if reasons:
-                                    good_streak = 0
-                                    reason_summary = " / ".join(reasons)
-                                    bubble_text = format_xiaoju_bubble_reason(reasons)
-
-                                    if is_moving:
-                                        ui_state = "MOVING"
-                                        ui_detail = "换姿势中"
-                                        bad_dwell_sec = max(0.0, bad_dwell_sec - 0.5 * dt)
-                                    else:
-                                        self._stats.add_duration(False, dt)
-                                        bad_dwell_sec += dt
-                                        s1 = preset["stage1_seconds"]
-                                        s2 = preset["stage2_seconds"]
-
-                                        if bad_dwell_sec >= s2:
-                                            ui_state = "STAGE2"
-                                            ui_detail = reason_summary
-                                            if current_dim_stage != 2:
-                                                if current_dim_stage == 0:
-                                                    self._stats.record_reminder()
-                                                current_dim_stage = 2
-                                                safe_log(f"【小橘二阶提醒】{reason_summary}（静止 {bad_dwell_sec:.1f}s）")
-                                            self._emit_pet("warn", bubble_text, 2, False, last_pet_state)
-                                            self._emit_status("alert", f"小橘提醒：{reason_summary}", last_emitted_status)
-                                        elif bad_dwell_sec >= s1:
-                                            ui_state = "STAGE1"
-                                            ui_detail = reason_summary
-                                            if current_dim_stage != 1:
-                                                if current_dim_stage == 0:
-                                                    self._stats.record_reminder()
-                                                current_dim_stage = 1
-                                                safe_log(f"【小橘一阶警觉】{reason_summary}（静止 {bad_dwell_sec:.1f}s）")
-                                            self._emit_pet("alert", reason_summary, 1, False, last_pet_state)
-                                            self._emit_status("warning", f"小橘注意：{reason_summary}", last_emitted_status)
-                                        else:
-                                            ui_state = "BUFFERING"
-                                            ui_detail = f"{bad_dwell_sec:.1f}s / {s1:.0f}s"
-                                            self._emit_status("normal", "小橘守护中", last_emitted_status)
-                                else:
-                                    self._stats.add_duration(True, dt)
-                                    good_streak += 1
-                                    bad_dwell_sec = max(0.0, bad_dwell_sec - 4.0 * dt)
-                                    if current_dim_stage > 0 and good_streak >= 2:
-                                        current_dim_stage = 0
-                                        bad_dwell_sec = 0.0
-                                        cooldown_until = now + preset["cooldown_seconds"]
-                                        self._emit_pet("praise", "坐直啦，好棒～", 0, False, last_pet_state)
-                                        safe_log(f"坐姿恢复，小橘表扬（进入 {preset['cooldown_seconds']:.0f}s 冷静期）。")
-                                    elif current_dim_stage == 0:
-                                        self._emit_pet("good", "", 0, False, last_pet_state)
-                                    ui_state = "LEAN_BACK" if leaning_back else "NORMAL"
-                                    ui_detail = ""
-                                    mode_tag = "Face+Pose" if latest_data["pose"] is not None else "纯Face"
-                                    self._emit_status("normal", f"小橘守护中（{mode_tag}）", last_emitted_status)
-
-                    if now - last_stats_emit >= 5.0:
-                        last_stats_emit = now
-                        self.stats_updated.emit(self._stats.summary_text())
-
-                if preview_enabled:
-                    if latest_data is not None:
-                        cv2.circle(frame, latest_data["nose_px"], 5, (0, 255, 255), -1)
-                        cv2.line(frame, latest_data["eye_r_px"], latest_data["eye_l_px"], (255, 200, 0), 2)
-                        if latest_data["pose"] is not None:
-                            sh_l = latest_data["pose"]["sh_left_px"]
-                            sh_r = latest_data["pose"]["sh_right_px"]
-                            cv2.line(frame, sh_l, sh_r, (0, 255, 128), 3)
-                            cv2.circle(frame, sh_l, 5, (0, 255, 128), -1)
-                            cv2.circle(frame, sh_r, 5, (0, 255, 128), -1)
-
-                    status_map = {
-                        "UNCALIBRATED": ("Press Ctrl+Alt+C to Calibrate", (0, 220, 255)),
-                        "CALIBRATING": ("Calibrating...", (0, 220, 255)),
-                        "NO_FACE": ("Away (XiaoJu Resting)", (180, 180, 180)),
-                        "NOT_LOOKING": ("Not Looking (Paused)", (255, 200, 0)),
-                        "COOLDOWN": ("Cooldown (Protected)", (120, 230, 180)),
-                        "MOVING": ("Moving (Timer Paused)", (255, 200, 120)),
-                        "LEAN_BACK": ("Leaning Back (Exempt)", (120, 240, 180)),
-                        "BUFFERING": (f"Stillness: {ui_detail}", (0, 180, 255)),
-                        "STAGE1": ("STAGE 1: XiaoJu Alert (!)", (0, 165, 255)),
-                        "STAGE2": ("STAGE 2: XiaoJu Warn + Dim", (0, 80, 255)),
-                        "NORMAL": ("Posture: Comfortable OK", (0, 220, 0)),
-                    }
-                    text, color = status_map.get(ui_state, ("Running", (0, 220, 0)))
-                    cv2.putText(frame, text, (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.70, color, 2, cv2.LINE_AA)
-
-                    if latest_data is not None and profile is not None:
-                        th = compute_personal_thresholds(profile, SENSITIVITY_PRESETS[sensitivity_key])
-                        l1 = (
-                            f"NoseY:{latest_data['nose_y']:.3f}/{th['nose_y_limit']:.3f}  "
-                            f"Eye:{latest_data['eye_dist']:.0f}/{th['eye_dist_limit']:.0f}"
-                        )
-                        cv2.putText(frame, l1, (12, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (235, 235, 235), 1, cv2.LINE_AA)
-                        p = latest_data["pose"]
-                        if p is not None and th["shoulder_min"] is not None:
-                            nk_str = f"{p['neck_ratio']:.2f}/{th['neck_ratio_limit']:.2f}" if (p["neck_ratio"] and th["neck_ratio_limit"]) else "N/A"
-                            l2 = f"Sh:{p['shoulder_angle']:+.1f} [{th['shoulder_min']:+.0f},{th['shoulder_max']:+.0f}] Neck:{nk_str}"
-                            cv2.putText(frame, l2, (12, 82), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (120, 255, 180), 1, cv2.LINE_AA)
-
-                    h, w = frame.shape[:2]
-                    preview_h = int(h * (PREVIEW_WIDTH / w))
-                    preview_bgr = cv2.resize(frame, (PREVIEW_WIDTH, preview_h))
-                    preview_rgb = cv2.cvtColor(preview_bgr, cv2.COLOR_BGR2RGB)
-                    qimg = QImage(
-                        preview_rgb.data,
-                        PREVIEW_WIDTH,
-                        preview_h,
-                        PREVIEW_WIDTH * 3,
-                        QImage.Format.Format_RGB888,
-                    ).copy()
-                    self.frame_ready.emit(qimg)
-                    sleep_sec = 0.05
+                with self._lock:
+                    if (
+                        not self._running
+                        or self._manual_paused
+                        or self._snooze_until > now
+                        or self._request != request
+                    ):
+                        continue
+                if revision != request or options != (level, custom):
+                    revision = request
+                    options = (level, custom)
+                    monitor = cal = None
+                info = {}
+                if calibrating:
+                    if cal is None:
+                        cal = core.Calibration(now)
+                    pet("calibrating")
+                    done = False
+                    try:
+                        profile, msg = cal.feed(m, now)
+                        done = profile is not None
+                    except ValueError as exc:
+                        profile, msg, done = None, str(exc), True
+                    if done:
+                        with self._lock:
+                            if request != self._request:
+                                continue
+                            self._calibrating = False
+                            if profile:
+                                self._profile = profile
+                        if profile:
+                            self.profile_updated.emit(profile)
+                        self.calibration_finished.emit(bool(profile), msg)
+                        cal = monitor = None
+                        pet()
+                    info = dict(status=msg)
+                    status("warning", msg)
+                elif not self._profile:
+                    pet()
+                    msg = "坐好后，点「记住我的坐姿」" if "gap" in m else "请让面部和双肩同时入镜"
+                    info = dict(status=msg)
+                    status("warning", msg)
                 else:
-                    remaining = active_interval - (time.monotonic() - last_detect_time)
-                    sleep_sec = max(0.05, remaining)
-
-                self._wake_event.clear()
-                self._wake_event.wait(timeout=sleep_sec)
+                    if monitor is None:
+                        monitor = core.Monitor(self._profile)
+                    info = monitor.step(m, now, level, custom)
+                    if info["good"] is not None:
+                        self._stats.add_duration(info["good"], info["dt"])
+                    if info["chime"]:
+                        self.strong_reminder.emit()
+                    if info["reminder"]:
+                        self._stats.record_reminder()
+                    pet(info["mode"], info["message"], info["dim_stage"])
+                    status(
+                        "alert"
+                        if info["stage"] == 2
+                        else "warning"
+                        if info["active"] or info["quality"]
+                        else "normal",
+                        info["status"],
+                    )
+                if now >= next_stats:
+                    self.stats_updated.emit(self._stats.summary_text())
+                    next_stats = now + 5
+                if preview:
+                    for key, color in (("face", (75, 212, 255)), ("pose", (130, 235, 84))):
+                        if data and data.get(key):
+                            a, b = data[key]["line"]
+                            cv2.line(frame, a, b, color, 2, cv2.LINE_AA)
+                            for xy in (a, b):
+                                cv2.circle(frame, xy, 4, color, -1, cv2.LINE_AA)
+                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    h, w = rgb.shape[:2]
+                    q = QImage(rgb.data, w, h, rgb.strides[0], QImage.Format.Format_RGB888).copy()
+                    self.frame_ready.emit(q)
+                    self.metrics_ready.emit(
+                        dict(
+                            info,
+                            level=level,
+                            reacquired=bool(data and data.get("reacquired")),
+                            partial_body=bool(
+                                data
+                                and data.get("present")
+                                and not (data.get("pose") or data.get("face"))
+                            ),
+                        )
+                    )
+                self._wake_event.wait(
+                    max(
+                        0.005,
+                        (0.125 if preview or calibrating else 0.2) - (time.monotonic() - start),
+                    )
+                )
+        except Exception as exc:
+            self.error_occurred.emit(
+                f"检测停止，请检查模型或设备后重启。\n{type(exc).__name__}: {exc}"
+            )
         finally:
-            self._stats.flush()
             self._release_camera(cap)
-            cap = None
             if detector is not None:
                 detector.close()
-            gc.collect()
-            safe_log("摄像头与检测引擎已彻底释放。")
+            self._stats.flush()

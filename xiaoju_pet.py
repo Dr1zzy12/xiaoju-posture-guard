@@ -32,10 +32,10 @@ from PyQt6.QtWidgets import QApplication, QWidget
 from posture_engine import apply_win32_click_through, apply_win32_window_flags
 
 SPRITE_SIZE = 32
-PAD_TOP = 14   # 预留给头顶 ! / 爱心 / Zzz 特效（绘制在独立穿透浮层中）
+PAD_TOP = 21  # 预留给头顶 ! / 爱心 / Zzz 特效（绘制在独立穿透浮层中）
 PAD_SIDE = 6
 CANVAS_W = SPRITE_SIZE + PAD_SIDE * 2  # 44 逻辑像素（完整含特效画布）
-CANVAS_H = SPRITE_SIZE + PAD_TOP       # 46 逻辑像素
+CANVAS_H = SPRITE_SIZE + PAD_TOP  # 46 逻辑像素
 
 PET_PRAISE_LINES = (
     "呼噜呼噜～",
@@ -162,7 +162,16 @@ class PetFxOverlay(QWidget):
         super().showEvent(event)
         apply_win32_click_through(int(self.winId()))
 
-    def sync(self, pet_x: int, pet_y: int, anim: str, frame_idx: int, facing: int, scale: int, pet_visible: bool) -> None:
+    def sync(
+        self,
+        pet_x: int,
+        pet_y: int,
+        anim: str,
+        frame_idx: int,
+        facing: int,
+        scale: int,
+        pet_visible: bool,
+    ) -> None:
         self._anim = anim
         self._frame_idx = frame_idx
         self._facing = facing
@@ -170,7 +179,7 @@ class PetFxOverlay(QWidget):
 
         meta = self._atlas.animations.get(anim, {})
         active_fx = [tr for tr in meta.get("fx", []) if tr.get("fx") != "bubble"]
-        if not pet_visible or not active_fx:
+        if not pet_visible or (not active_fx and anim != "warn"):
             if self.isVisible():
                 self.hide()
             return
@@ -188,6 +197,42 @@ class PetFxOverlay(QWidget):
         draw_active_fx(painter, self._atlas, self._anim, self._frame_idx, self._facing, self._scale)
 
 
+def draw_alarm(p, anim, frame, facing, scale):
+    """Draw manga anger veins and impact strokes in the transparent, click-through layer."""
+    p.save()
+    p.scale(scale, scale)
+    if facing < 0:
+        p.translate(CANVAS_W, 0)
+        p.scale(-1, 1)
+    pulse = frame % 4 in (1, 2)
+    p.translate(0, 0 if pulse else 2)
+    red = QColor("#ff3647" if pulse else "#f54843")
+    border = QColor("#541325")
+    cream = QColor("#fff2cb")
+
+    def pixels(points):
+        for size, color in [(2, border), (1, cream), (0, red)]:
+            for x, y, w, h in points:
+                p.fillRect(x - size, y - size, w + size * 2, h + size * 2, color)
+
+    # Four inward-facing, bent red strokes.
+    points = []
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            for x, y in ((3, 8), (3, 7), (3, 6), (3, 5), (4, 4), (5, 3), (6, 3), (7, 3), (8, 3)):
+                points.append((14 + sx * x - 1, 12 + sy * y - 1, 2, 2))
+    pixels(points)
+    marks = [(30, 4, 5, 9), (31, 13, 3, 3), (31, 19, 3, 3)]
+    if anim == "warn":
+        marks.extend([(38, 6, 3, 9), (38, 18, 3, 3)])
+    pixels(marks)
+    p.fillRect(31, 5, 1, 6, cream)
+    if pulse:
+        p.fillRect(3, 19, 2, 4, red)
+        p.fillRect(2, 20, 4, 2, red)
+    p.restore()
+
+
 def draw_active_fx(
     painter: QPainter, atlas: XiaoJuAtlas, anim: str, frame_idx: int, facing: int, scale: int
 ) -> None:
@@ -197,6 +242,9 @@ def draw_active_fx(
     if not frames:
         return
     idx = frame_idx % len(frames)
+    if anim in ("alert", "warn"):
+        draw_alarm(painter, anim, idx, facing, scale)
+        return
 
     for tr in meta.get("fx", []):
         fx_name = tr.get("fx")
@@ -245,7 +293,9 @@ class PetSpeechBubble(QWidget):
         super().showEvent(event)
         apply_win32_click_through(int(self.winId()))
 
-    def show_bubble(self, text: str, anchor_center_x: int, anchor_top_y: int, auto_hide_ms: int = 0) -> None:
+    def show_bubble(
+        self, text: str, anchor_center_x: int, anchor_top_y: int, auto_hide_ms: int = 0
+    ) -> None:
         self._text = text
         self._hide_timer.stop()
 
@@ -338,7 +388,9 @@ class PetSpeechBubble(QWidget):
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         painter.setPen(QColor("#3A2218"))
         painter.setFont(self._font)
-        painter.drawText(QRectF(2, 1, box_w - 3, box_h - 2), Qt.AlignmentFlag.AlignCenter, self._text)
+        painter.drawText(
+            QRectF(2, 1, box_w - 3, box_h - 2), Qt.AlignmentFlag.AlignCenter, self._text
+        )
 
 
 class XiaoJuPetWidget(QWidget):
@@ -427,12 +479,16 @@ class XiaoJuPetWidget(QWidget):
 
     def is_point_on_cat_body(self, local_x: int, local_y: int) -> bool:
         """检查本地坐标是否落在小橘本体非透明像素内（用于单测验证像素热区）。"""
-        region = self._atlas.get_hit_region(self._current_anim, self._frame_idx, self._facing, self._scale)
+        region = self._atlas.get_hit_region(
+            self._current_anim, self._frame_idx, self._facing, self._scale
+        )
         return region.contains(QPoint(int(local_x), int(local_y)))
 
     def _update_pixel_mask(self) -> None:
         """应用逐像素透明窗口遮罩，只让小橘本体像素响应鼠标，四周透明区域彻底穿透。"""
-        region = self._atlas.get_hit_region(self._current_anim, self._frame_idx, self._facing, self._scale)
+        region = self._atlas.get_hit_region(
+            self._current_anim, self._frame_idx, self._facing, self._scale
+        )
         if not region.isEmpty():
             self.setMask(region)
 
@@ -493,18 +549,26 @@ class XiaoJuPetWidget(QWidget):
     def _sync_aux_overlays(self) -> None:
         visible = self.isVisible() and not self._hidden_for_fullscreen
         self._fx_overlay.sync(
-            self.x(), self.y(), self._current_anim, self._frame_idx, self._facing, self._scale, visible
+            self.x(),
+            self.y(),
+            self._current_anim,
+            self._frame_idx,
+            self._facing,
+            self._scale,
+            visible,
         )
         if self._bubble.isVisible():
             anchor_x = self.x() + self.width() // 2
-            anchor_y = self.y() - 10 * self._scale
+            anchor_y = (
+                self.y() - (22 if self._posture_mode in ("alert", "warn") else 10) * self._scale
+            )
             self._bubble.reposition(anchor_x, anchor_y)
 
     def show_bubble(self, text: str, auto_hide_ms: int = 0) -> None:
         if self._hidden_for_fullscreen or not self.isVisible():
             return
         anchor_x = self.x() + self.width() // 2
-        anchor_y = self.y() - 10 * self._scale
+        anchor_y = self.y() - (22 if self._posture_mode in ("alert", "warn") else 10) * self._scale
         self._bubble.show_bubble(text, anchor_x, anchor_y, auto_hide_ms=auto_hide_ms)
 
     def hide_bubble(self) -> None:
@@ -521,7 +585,9 @@ class XiaoJuPetWidget(QWidget):
         self._sync_aux_overlays()
         self.update()
 
-    def apply_posture_state(self, mode: str, bubble_msg: str = "", hide_for_fullscreen: bool = False) -> None:
+    def apply_posture_state(
+        self, mode: str, bubble_msg: str = "", hide_for_fullscreen: bool = False
+    ) -> None:
         self._hidden_for_fullscreen = hide_for_fullscreen
         if hide_for_fullscreen:
             self._bubble.hide_bubble()
@@ -542,11 +608,14 @@ class XiaoJuPetWidget(QWidget):
             if not self._bubble._hide_timer.isActive():
                 self._bubble.hide_bubble()
         elif mode == "calibrating":
-            self._set_anim("alert")
+            self._set_anim("idle")
             self._bubble.hide_bubble()
         elif mode == "alert":
             self._set_anim("alert")
-            self._bubble.hide_bubble()
+            if bubble_msg:
+                self.show_bubble(bubble_msg, auto_hide_ms=0)
+            else:
+                self._bubble.hide_bubble()
         elif mode == "warn":
             self._set_anim("warn")
             if bubble_msg:
@@ -663,7 +732,9 @@ class XiaoJuPetWidget(QWidget):
             self._falling = False
             self._drag_press_global = event.globalPosition().toPoint()
             self._drag_offset = self._drag_press_global - self.pos()
-            self._prev_anim_before_drag = self._current_anim if self._current_anim != "drag" else "idle"
+            self._prev_anim_before_drag = (
+                self._current_anim if self._current_anim != "drag" else "idle"
+            )
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
         elif event.button() == Qt.MouseButton.RightButton:
@@ -724,9 +795,13 @@ class XiaoJuPetWidget(QWidget):
         if frames:
             sprite = frames[self._frame_idx % len(frames)]
             if self._facing == -1:
-                sprite = sprite.transformed(QTransform().scale(-1, 1), Qt.TransformationMode.FastTransformation)
+                sprite = sprite.transformed(
+                    QTransform().scale(-1, 1), Qt.TransformationMode.FastTransformation
+                )
             painter.drawPixmap(PAD_SIDE * s, PAD_TOP * s, SPRITE_SIZE * s, SPRITE_SIZE * s, sprite)
-            draw_active_fx(painter, self._atlas, self._current_anim, self._frame_idx, self._facing, s)
+            draw_active_fx(
+                painter, self._atlas, self._current_anim, self._frame_idx, self._facing, s
+            )
         painter.end()
         return pm
 
@@ -740,7 +815,9 @@ class XiaoJuPetWidget(QWidget):
             return
         sprite = frames[self._frame_idx % len(frames)]
         if self._facing == -1:
-            sprite = sprite.transformed(QTransform().scale(-1, 1), Qt.TransformationMode.FastTransformation)
+            sprite = sprite.transformed(
+                QTransform().scale(-1, 1), Qt.TransformationMode.FastTransformation
+            )
         s = self._scale
         painter.drawPixmap(0, 0, SPRITE_SIZE * s, SPRITE_SIZE * s, sprite)
 

@@ -1,274 +1,392 @@
-"""
-XiaoJu v2 自动化功能与视觉质检脚本（不打开摄像头，安全离线验证）。
-"""
+"""Run from the app directory with .venv/Scripts/python.exe tests/verify_xiaoju.py."""
 
+import sys, os, unittest, json
 from pathlib import Path
-import sys
-import tempfile
+from unittest.mock import Mock, patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
 import numpy as np
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
-from PyQt6.QtWidgets import QApplication
+import posture_core as c
+import posture_engine as p
+import xiaoju_app as a
+import review_panel as ui
+from PyQt6.QtGui import QFontDatabase
 
-PROJECT_DIR = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_DIR))
-
-import posture_engine as pe  # noqa: E402
-import xiaoju_app as xa  # noqa: E402
-import xiaoju_pet as xp  # noqa: E402
+app = a.QApplication([])
+QFontDatabase.addApplicationFont("C:/Windows/Fonts/msyh.ttc")
 
 
-def run_logic_tests() -> None:
-    print("[1/4] 检查素材图集与全部 66 帧...")
-    atlas = xp.XiaoJuAtlas(PROJECT_DIR / "assets")
-    assert len(atlas.animations) == 10, f"期望 10 套动作，实际 {len(atlas.animations)}"
-    total_frames = sum(len(v) for v in atlas.frames.values())
-    assert total_frames == 66, f"期望 66 帧，实际 {total_frames}"
-    for anim_name, frames in atlas.frames.items():
-        for pm in frames:
-            assert pm.width() == 32 and pm.height() == 32, f"{anim_name} 帧尺寸非 32x32"
-    for fx_name in ("exclaim", "heart", "zzz", "bubble"):
-        assert fx_name in atlas.fx_pixmaps and len(atlas.fx_pixmaps[fx_name]) >= 1
-    print(f"  OK: 10 套动画 / {total_frames} 帧 + 4 组像素特效完整加载。")
-
-    print("[2/4] 检查双离线 AI 模型（Face + Google Pose Lite）加载与推理...")
-    det = pe.HybridPostureDetector()
-    assert det.has_pose_engine, "Pose Lite 引擎未成功加载"
-    blank = np.zeros((480, 640, 3), dtype=np.uint8)
-    assert det.detect(blank) is None
-    det.close()
-    print("  OK: Face Landmarker + Pose Lite 离线加载、推理与释放零报错。")
-
-    print("[3/4] 检查配置继承、默认 2x 紧凑尺寸与个人阈值算法...")
-    cfg = pe.load_config()
-    assert cfg["pet_scale"] == 2, f"默认尺寸应为 2x (64px)，实际 {cfg['pet_scale']}"
-    assert cfg["enable_screen_dim"] is True
-    profile_for_test = profile_for_test or {
-        "safe_nose_y_max": 0.56, "safe_nose_y_min": 0.50,
-        "safe_eye_dist_max": 90.0, "safe_eye_dist_min": 82.0,
-        "safe_pitch_min": -8.0, "safe_pitch_max": 6.0,
-        "safe_yaw_min": -14.0, "safe_yaw_max": 14.0,
-        "safe_shoulder_min": -3.0, "safe_shoulder_max": 3.0,
-        "safe_neck_ratio_min": 0.50, "bad_nose_y": 0.68, "bad_eye_dist": 112.0, "bad_neck_ratio": 0.36,
-    }
-
-    for level in ("low", "medium", "high"):
-        th = pe.compute_personal_thresholds(profile_for_test, pe.SENSITIVITY_PRESETS[level])
-        assert th["nose_y_limit"] > profile_for_test["safe_nose_y_max"]
-        assert th["eye_dist_limit"] > profile_for_test["safe_eye_dist_max"]
-        assert th["lean_back_eye_limit"] < profile_for_test["safe_eye_dist_max"]
-
-    for reason, keyword in (
-        ("凑太近/探颈", "太近"),
-        ("塌腰/下沉", "腰塌"),
-        ("高低肩/歪坐", "肩膀"),
-        ("缩脖/乌龟颈", "缩脖子"),
-    ):
-        msg = pe.format_xiaoju_bubble_reason([reason])
-        assert keyword in msg, f"气泡台词不匹配: {msg}"
-
-    with tempfile.TemporaryDirectory() as tmp:
-        stats = pe.DailyStatsStore(Path(tmp) / "stats.json")
-        for _ in range(9):
-            stats.add_duration(True, 5.0)
-        stats.add_duration(False, 5.0)
-        # 超过 5s 的休眠尖峰应被安全忽略
-        stats.add_duration(False, 120.0)
-        stats.record_reminder()
-        stats.flush()
-        summary = stats.summary_text()
-        assert "90%" in summary and "提醒 1 次" in summary, f"统计汇总异常: {summary}"
-
-    # P0-1 测试：校准合理性校验（反向/幅度过小坏示范应自动清洗并报警；正常坏示范应保留）
-    safe_demo = [
-        {"nose_y": 0.50, "eye_dist": 85.0, "pitch": -2.0, "yaw": -8.0, "pose": {"shoulder_angle": -1.0, "neck_ratio": 0.52}},
-        {"nose_y": 0.53, "eye_dist": 88.0, "pitch": -5.0, "yaw": 8.0, "pose": {"shoulder_angle": 1.0, "neck_ratio": 0.50}},
-        {"nose_y": 0.52, "eye_dist": 86.0, "pitch": 1.0, "yaw": 0.0, "pose": {"shoulder_angle": 0.0, "neck_ratio": 0.51}},
-    ]
-    bad_inverted = [
-        {"nose_y": 0.45, "eye_dist": 76.0, "pitch": 2.0, "yaw": 0.0, "pose": {"shoulder_angle": 0.0, "neck_ratio": 0.56}},
-    ]
-    prof_bad, valid_bad, note_bad = pe.build_calibrated_profile(safe_demo, bad_inverted)
-    assert valid_bad is False and prof_bad["bad_nose_y"] is None and prof_bad["bad_eye_dist"] is None and prof_bad["bad_neck_ratio"] is None
-    assert "四角安全区" in note_bad
-
-    bad_real = [
-        {"nose_y": 0.65, "eye_dist": 108.0, "pitch": -4.0, "yaw": 0.0, "pose": {"shoulder_angle": -2.0, "neck_ratio": 0.36}},
-    ]
-    prof_good, valid_good, note_good = pe.build_calibrated_profile(safe_demo, bad_real)
-    assert valid_good is True and prof_good["bad_nose_y"] == 0.65 and prof_good["bad_eye_dist"] == 108.0
-    assert "塌腰" in note_good and "凑近" in note_good and "缩脖" in note_good
-
-    # P0-2 测试：Windows 单实例互斥锁
-    g1 = pe.SingleInstanceGuard("Local\\XiaoJu_P0_UnitTest_Mutex")
-    g2 = pe.SingleInstanceGuard("Local\\XiaoJu_P0_UnitTest_Mutex")
-    assert g1.acquire() is True, "首次获取互斥锁应成功"
-    assert g2.acquire() is False, "重复获取同一互斥锁应被拦截"
-    g1.release()
-    assert g2.acquire() is True, "释放后再次获取应成功"
-    g2.release()
-    print("  OK: 配置清洗、P0-1 校准校验、P0-2 单实例锁、三档阈值与本地统计全部通过。")
+def m(**kwargs):
+    return dict(
+        dict(size=0.2, roll=0, turn=0, width=0.5, tilt=0, cx=0.5, cy=0.6, offset=0, gap=0.42),
+        **kwargs,
+    )
 
 
-def run_ui_and_visual_qa(app: QApplication, out_png: Path) -> None:
-    print("[4/4] 测试 PyQt6 主控制器状态机并渲染视觉质检图...")
-    ctrl = xa.XiaoJuAppController(app, no_camera=True)
-    app.processEvents()
+profile = c.baseline([m()] * 30)
+face = dict(size=0.2, x=0.5, y=0.39, roll=0, turn=0, line=((120, 90), (220, 90)))
+pose = dict(cx=0.5, cy=0.6, width=0.5, tilt=0, line=((50, 180), (270, 180)))
 
-    try:
-        assert ctrl.pet.current_scale == 2
-        assert ctrl.pet.width() == xp.SPRITE_SIZE * 2 and ctrl.pet.height() == xp.SPRITE_SIZE * 2
 
-        # P0-3 测试：像素级精准热区（窗口紧贴 32x32 本体，左上角透明空白穿透，小橘肚子中心可点击）
-        ctrl.pet._set_anim("idle", reset=True)
-        assert ctrl.pet.is_point_on_cat_body(0, 0) is False, "左上角透明像素应穿透"
-        assert ctrl.pet.is_point_on_cat_body(ctrl.pet.width() - 1, 0) is False, "右上角透明像素应穿透"
-        assert ctrl.pet.is_point_on_cat_body(ctrl.pet.width() // 2, 22 * 2) is True, "小橘肚子中心应可点击"
-        # 头顶特效在独立 100% 穿透浮层中，alert 时自动显示，idle 时自动隐藏
-        ctrl.pet._set_anim("alert", reset=True)
-        assert ctrl.pet._fx_overlay.isVisible() is True, "alert 时头顶感叹号穿透浮层应显示"
-        ctrl.pet._set_anim("idle", reset=True)
-        assert ctrl.pet._fx_overlay.isVisible() is False, "idle 时头顶特效浮层应自动隐藏"
+class Regression(unittest.TestCase):
+    def check(self, key, **kw):
+        r = c.Monitor(profile)
+        results = [r.step(m(**kw), i / 5, "medium", {}) for i in range(106)]
+        self.assertEqual(results[-1]["active"], [key])
+        self.assertEqual([results[i]["dim_stage"] for i in (49, 50, 99, 100)], [0, 1, 1, 2])
+        self.assertEqual(sum(x["reminder"] for x in results), 1)
 
-        # 测试状态切换（不开启摄像头）
-        ctrl._on_pet_state_changed("good", "", 0, False)
-        assert ctrl.pet.current_anim == "idle"
+    def test_near(self):
+        self.check("near", size=0.24)
 
-        ctrl._on_pet_state_changed("alert", "凑太近/探颈", 1, False)
-        assert ctrl.pet.current_anim == "alert"
+    def test_far(self):
+        self.check("far", size=0.15)
 
-        ctrl._on_pet_state_changed("warn", "小橘提醒你：离屏幕太近啦！", 2, False)
-        assert ctrl.pet.current_anim == "warn"
-        assert ctrl.pet.speech_bubble.isVisible()
+    def test_tilt(self):
+        self.check("tilt", tilt=-8)
 
-        ctrl._on_pet_state_changed("praise", "坐直啦，好棒～", 0, False)
-        assert ctrl.pet.current_anim == "happy"
+    def test_shift(self):
+        self.check("shift", cx=0.62)
 
-        ctrl._on_pet_state_changed("sleep", "", 0, False)
-        assert ctrl.pet.current_anim == "sleep"
+    def test_lean(self):
+        self.check("lean", offset=-0.2)
 
-        # 测试全屏自动隐藏小橘与恢复
-        ctrl._on_pet_state_changed("sleep", "", 0, True)
-        assert not ctrl.pet.isVisible()
-        ctrl._on_pet_state_changed("good", "", 0, False)
-        assert ctrl.pet.isVisible()
+    def test_gap(self):
+        self.check("gap", gap=0.25)
 
-        # 测试纯小橘模式（关闭全屏柔暗）
-        ctrl.set_screen_dim_enabled(False)
-        ctrl._on_pet_state_changed("warn", "小橘提醒你：腰塌下去咯，挺起来～", 2, False)
-        assert ctrl.overlay._target_stage == 0
-        ctrl.set_screen_dim_enabled(True)
+    def test_drop(self):
+        self.check("drop", cy=0.68)
 
-        # 测试尺寸切换并恢复 2x
-        ctrl.change_pet_scale(3)
-        assert ctrl.pet.width() == xp.SPRITE_SIZE * 3
-        ctrl.change_pet_scale(4)
-        assert ctrl.pet.width() == xp.SPRITE_SIZE * 4
-        ctrl.change_pet_scale(2)
-        assert ctrl.pet.width() == xp.SPRITE_SIZE * 2
+    def test_roll(self):
+        self.check("roll", roll=18)
 
-        # 渲染视觉质检拼图（1100x660）：上排尺寸对比（带 44px 模拟任务栏），下排核心状态 + 气泡 + 托盘图标
-        sheet = QPixmap(1100, 660)
-        sheet.fill(QColor("#181C28"))
-        p = QPainter(sheet)
-        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+    def test_turn_preserves_shoulder(self):
+        self.check("tilt", tilt=10, turn=0.35, size=0.12)
 
-        # 标题
-        p.setPen(QColor("#EEF2FF"))
-        p.setFont(QFont("Microsoft YaHei UI", 14, QFont.Weight.Bold))
-        p.drawText(24, 34, "XiaoJu v2 视觉质检：左=2×(64px 默认) / 中=3×(96px) / 右=4×(128px) 在 44px 任务栏上的实机比例")
+    def test_noise(self):
+        r = c.Monitor(profile)
+        for i in range(200):
+            self.assertTrue(
+                r.step(m(tilt=(-1) ** i, size=0.2 + (i % 3) * 0.002), i / 5, "medium", {})["good"]
+            )
 
-        # 上排：模拟 44px 任务栏底条
-        taskbar_y = 264
-        p.fillRect(24, taskbar_y, 1052, 44, QColor("#11141E"))
-        p.setPen(QPen(QColor("#334155"), 1))
-        p.drawLine(24, taskbar_y, 1076, taskbar_y)
-        p.setPen(QColor("#94A3B8"))
-        p.setFont(QFont("Microsoft YaHei UI", 10))
-        p.drawText(40, taskbar_y + 27, "Windows 任务栏模拟区（高 44px）")
+    def test_independent(self):
+        r = c.Monitor(profile)
+        for i in range(90):
+            self.assertEqual(
+                r.step(m(size=0.25) if i < 45 else m(tilt=10), i / 5, "medium", {})["dim_stage"], 0
+            )
 
-        scale_slots = [(2, 160, "2× 小巧 (64px · 默认)"), (3, 470, "3× 适中 (96px)"), (4, 810, "4× 偏大 (128px)")]
-        for sc, cx, label in scale_slots:
-            ctrl.pet.set_scale(sc)
-            ctrl.pet.set_facing(-1)
-            ctrl.pet._set_anim("idle", reset=True)
-            pm = ctrl.pet.render_frame_to_pixmap()
-            draw_x = cx - pm.width() // 2
-            draw_y = taskbar_y - pm.height() + sc
-            p.drawPixmap(draw_x, draw_y, pm)
-            p.setPen(QColor("#7FD8BE") if sc == 2 else QColor("#CBD5E1"))
-            p.setFont(QFont("Microsoft YaHei UI", 10, QFont.Weight.Bold if sc == 2 else QFont.Weight.Normal))
-            p.drawText(cx - 80, taskbar_y + 27, label)
+    def test_missing(self):
+        r = c.Monitor(profile)
+        self.assertIsNone(r.step({}, 0, "medium", {})["good"])
+        self.assertIsNone(r.step(c.measure(dict(face=face)), 1, "medium", {})["good"])
+        self.assertIn(
+            "tilt", r.step(c.measure(dict(pose=dict(pose, tilt=-15))), 2, "medium", {})["active"]
+        )
 
-        # 下排：3× 清晰展示全部联动状态 + 像素气泡 + 托盘图标
-        p.setPen(QColor("#EEF2FF"))
-        p.setFont(QFont("Microsoft YaHei UI", 13, QFont.Weight.Bold))
-        p.drawText(24, 348, "核心体态联动状态（均以最近邻无模糊渲染 + 像素 FX + 中文像素气泡）")
+    def test_cal(self):
+        cal = c.Calibration(0)
+        for i in range(60):
+            b, msg = cal.feed({} if 21 <= i < 26 else m(), i / 5)
+            if b:
+                break
+        self.assertTrue(c.valid(b))
+        self.assertGreaterEqual(i, 50)
+        self.assertEqual(b["samples"], len(cal.rows))
+        self.assertRaises(ValueError, c.baseline, [m(tilt=10 * (-1) ** j) for j in range(30)])
+        self.assertRaises(ValueError, c.Calibration(0).feed, {}, 36)
 
-        ctrl.pet.set_scale(3)
-        states = [
-            ("idle", 0, -1, None, "正常待机 (idle)"),
-            ("alert", 0, -1, None, "一阶警觉 (alert + !)"),
-            ("warn", 1, -1, "小橘提醒你：离屏幕太近啦！", "二阶提醒 (warn + 气泡)"),
-            ("happy", 4, 1, "坐直啦，好棒～", "坐直表扬 (happy + ❤)"),
-            ("sleep", 1, -1, None, "暂停/休眠 (sleep + Zzz)"),
-            ("drag", 1, 1, None, "拎起蹬腿 (drag)"),
+    def test_cooldown(self):
+        r = c.Monitor(profile)
+        a1 = [r.step(m() if 110 <= j < 120 else m(tilt=9), j / 5, "medium", {}) for j in range(260)]
+        self.assertEqual(a1[104]["dim_stage"], 2)
+        self.assertFalse(a1[130]["good"])
+        self.assertFalse(any(x["dim_stage"] for x in a1[115:230]))
+        self.assertEqual(a1[-1]["dim_stage"], 1)
+
+    def test_sensitivity(self):
+        for lvl, on in [("low", False), ("medium", False), ("high", True)]:
+            self.assertEqual(bool(c.Monitor(profile).step(m(tilt=3.5), 0, lvl, {})["active"]), on)
+        self.assertTrue(c.Monitor(profile).step(m(tilt=5), 0, "low", {"tilt": 4})["active"])
+
+    def test_both_sides(self):
+        for sign in (-1, 1):
+            for kw in (dict(tilt=sign * 4.2), dict(offset=sign * 0.09)):
+                for hz in (5, 8):
+                    r = c.Monitor(profile)
+                    seq = [
+                        r.step(x, i / hz, "medium", {})
+                        for i, x in enumerate([m()] * 4 + [m(**kw)] * 4 + [m()] * 3)
+                    ]
+                    self.assertFalse(seq[4]["stage"])
+                    self.assertEqual(seq[5]["mode"], "alert")
+                    self.assertTrue(seq[5]["side_alert"])
+                    self.assertFalse(any(x["dim_stage"] for x in seq))
+                    self.assertFalse(seq[-1]["stage"])
+                    self.assertEqual(sum(x["reminder"] for x in seq), 1)
+
+    def test_spike_and_translation(self):
+        for action in (m(tilt=16), m(offset=0.3), m(cx=0.7), m(roll=20)):
+            r = c.Monitor(profile)
+            seq = [
+                r.step(x, i / 5, "medium", {})
+                for i, x in enumerate([m()] * 3 + [action] + [m()] * 3)
+            ]
+            self.assertFalse(any(x["stage"] for x in seq))
+        r = c.Monitor(profile)
+        for i in range(45):
+            self.assertFalse(r.step(m(cx=0.65), i / 5, "medium", {})["stage"])
+
+    def test_quick_return(self):
+        r = c.Monitor(profile)
+        for i in range(20):
+            a1 = r.step(m(tilt=5 if i < 5 else -6 if i > 12 else 0), i / 5, "medium", {})
+            if i in (2, 14):
+                self.assertTrue(a1["side_alert"])
+            if i == 10:
+                self.assertFalse(a1["stage"])
+        self.assertEqual(r.cool, 0)
+
+    def test_cooldown_side_only(self):
+        r = c.Monitor(profile)
+        r.cool = 15
+        for i in range(45):
+            a1 = r.step(m(tilt=-6, size=0.24), i / 5, "medium", {})
+        self.assertEqual(a1["mode"], "alert")
+        self.assertEqual(a1["dim_stage"], 0)
+        self.assertFalse(a1["good"])
+        self.assertFalse(r.step({}, 9, "medium", {})["stage"])
+
+    def test_manual_side_threshold(self):
+        r = c.Monitor(profile)
+        for i in range(10):
+            self.assertFalse(r.step(m(tilt=6), i / 5, "high", {"tilt": 9})["stage"])
+
+    def test_ui_controls(self):
+        ctrl = Mock()
+        ctrl._worker = p.PostureWorker(
+            dict(profile=profile, sensitivity="medium", auto_pause_fullscreen=True), Mock()
+        )
+        ctrl._paused = False
+        ctrl._no_camera = False
+        ctrl._cfg = {}
+        cls = a.XiaoJuAppController
+        cls.snooze_30_min(ctrl)
+        self.assertTrue(ctrl._worker.is_snoozing())
+        cls.toggle_pause(ctrl)
+        self.assertFalse(ctrl._worker.is_snoozing() or ctrl._worker._manual_paused)
+        ctrl._last_state = ("warn", "靠近", 2, False)
+        ctrl._last_hide_for_fullscreen = False
+        with patch.object(a, "save_config"):
+            cls.set_screen_dim_enabled(ctrl, False)
+            cls.set_screen_dim_enabled(ctrl, True)
+        ctrl._overlay.set_stage.assert_called_with(2, "靠近")
+        cls.toggle_pet_visible(ctrl, True)
+        ctrl._pet.apply_posture_state.assert_called_with("warn", "靠近", hide_for_fullscreen=False)
+
+    def test_away_with_flicker(self):
+        r = c.Monitor(profile)
+        partial = c.measure(dict(pose=dict(pose, tilt=18)))
+        for j in range(90):
+            x = r.step(partial if j % 20 in (6, 7, 8) else {}, j / 5, "medium", {})
+            self.assertFalse(x["stage"])
+            self.assertIsNone(x["good"])
+        self.assertAlmostEqual(r.away, 14.8)
+        self.assertNotEqual(x["mode"], "sleep")
+        x = r.step({}, 18.2, "medium", {})
+        self.assertEqual(x["mode"], "sleep")
+        for j in range(92, 101):
+            x = r.step(partial, j / 5, "medium", {})
+        self.assertEqual(x["mode"], "alert")
+        self.assertEqual(r.away, 0)
+
+    def test_reacquire_coordinates(self):
+        from types import SimpleNamespace as P
+
+        d = p.HybridPostureDetector.__new__(p.HybridPostureDetector)
+        d._last_center = (0.5, 0.5, p.time.monotonic())
+        d._retry_at = 0
+        d._pose = None
+
+        def face_in(image, mp_image=None):
+            h, w = image.shape[:2]
+            lm = [P(x=0.5, y=0.5) for _ in range(468)]
+            lm[33].x -= 30 / w
+            lm[263].x += 30 / w
+            lm[10].y -= 50 / h
+            lm[152].y += 50 / h
+            return lm
+
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        d._find_face = face_in
+        full = d.detect(frame)
+        d._find_face = lambda crop, image=None: None if image is not None else face_in(crop)
+        second = d.detect(frame)
+        self.assertTrue(second["reacquired"])
+        self.assertAlmostEqual(full["face"]["size"], second["face"]["size"])
+        self.assertLess(abs(full["face"]["y"] - second["face"]["y"]), 0.002)
+        self.assertTrue(d.detect(frame)["reacquired"])
+        d._find_face = lambda *args: None
+        self.assertIsNone(d.detect(frame))
+
+    def test_partial_presence(self):
+        from types import SimpleNamespace as P
+
+        d = p.HybridPostureDetector.__new__(p.HybridPostureDetector)
+        d._last_center = None
+        d._retry_at = 0
+        d._find_face = lambda *args: None
+        d._pose = Mock()
+        lm = [
+            P(x=0.5, y=0.6, presence=1.0, visibility=float(i in (0, 2, 5, 11))) for i in range(33)
         ]
+        d._pose.detect.return_value.pose_landmarks = [lm]
+        data = d.detect(np.zeros((480, 640, 3), dtype=np.uint8))
+        self.assertTrue(data["present"])
+        self.assertIsNone(data["pose"])
+        r = c.Monitor(profile)
+        for j in range(100):
+            info = r.step(c.measure(data), j / 5, "medium", {})
+            self.assertIsNone(info["good"])
+            self.assertFalse(info["stage"])
+        self.assertIn("只看到一部分", info["status"])
+        self.assertEqual(r.away, 0)
+        for item in lm:
+            item.visibility = 0
+        self.assertIsNone(d.detect(np.zeros((480, 640, 3), dtype=np.uint8)))
+        self.assertIn("看不清", r.step({}, 20, "medium", {})["status"])
 
-        bubble = xp.PetSpeechBubble()
-        start_x = 34
-        slot_w = 174
-        base_y = 560
+    def test_friendly_tips(self):
+        for flags, expected in [
+            (["gap", "roll"], "头有点歪"),
+            (["gap", "tilt", "lean"], "身子有点歪"),
+            (["tilt", "gap"], "抬高"),
+            (["gap", "near"], "往后坐"),
+            (["gap"], "放松双肩"),
+        ]:
+            self.assertIn(expected, c.friendly_tip(flags))
+            self.assertEqual(c.friendly_tip(flags), c.friendly_tip(reversed(flags)))
+        for key in c.RULES:
+            self.assertTrue(c.friendly_tip([key]))
+        self.assertEqual(c.friendly_tip([]), "")
 
-        for i, (anim, fidx, face, btext, caption) in enumerate(states):
-            cx = start_x + i * slot_w + slot_w // 2
-            ctrl.pet.set_facing(face)
-            ctrl.pet._set_anim(anim, reset=True)
-            ctrl.pet._frame_idx = fidx
-            pm = ctrl.pet.render_frame_to_pixmap()
-            p.drawPixmap(cx - pm.width() // 2, base_y - pm.height(), pm)
+    def test_user_text_matches(self):
+        r = c.Monitor(profile)
+        for i in range(108):
+            info = r.step(m(gap=0.22, roll=19), i / 5, "medium", {})
+            self.assertEqual(set(info["active"]), {"gap", "roll"})
+            self.assertIn("头有点歪", info["status"])
+            if info["stage"]:
+                self.assertEqual(info["message"], info["status"])
+        self.assertEqual(info["stage"], 2)
 
-            if btext:
-                bubble.show_bubble(btext, cx, base_y - pm.height() + xp.PAD_TOP * 3)
-                app.processEvents()
-                bpm = bubble.grab()
-                p.drawPixmap(cx - bpm.width() // 2, base_y - pm.height() - bpm.height() + 36, bpm)
-                bubble.hide_bubble()
+    def test_chime_once_per_episode(self):
+        r = c.Monitor(profile)
+        flags = []
+        for j in range(340):
+            row = m(size=0.24, roll=18 if 107 <= j <= 115 else 0) if j < 130 or j >= 150 else m()
+            result = r.step(row, j / 5, "medium", {})
+            if result["chime"]:
+                flags.append(j)
+        self.assertEqual(len(flags), 2)
+        self.assertEqual(flags[0], 100)
+        self.assertGreater(flags[1], 250)
 
-            p.setPen(QColor("#CBD5E1"))
-            p.setFont(QFont("Microsoft YaHei UI", 9))
-            p.drawText(cx - 78, base_y + 22, 156, 22, Qt.AlignmentFlag.AlignCenter, caption)
+    def test_sound_level_and_mute(self):
+        from reminder import Reminder
 
-        bubble.close()
+        sound = Reminder.__new__(Reminder)
+        sound.config = {"volume": 35, "chime": False}
 
-        # 底部右侧绘制 4 种状态托盘图标
-        p.setPen(QColor("#94A3B8"))
-        p.setFont(QFont("Microsoft YaHei UI", 10))
-        p.drawText(24, 628, "系统托盘动态小橘图标（绿=守护中 / 黄=注意 / 红=提醒 / 灰=休眠暂停）：")
-        for idx, code in enumerate(("normal", "warning", "alert", "paused")):
-            ic_pm = ctrl._icons[code].pixmap(36, 36)
-            p.drawPixmap(480 + idx * 54, 604, ic_pm)
+        class Fake(Mock):
+            class Status:
+                Error = "error"
 
-        p.end()
-        out_png.parent.mkdir(parents=True, exist_ok=True)
-        assert sheet.save(str(out_png), "PNG"), "保存视觉质检图失败"
+        sound.effect = Fake()
+        sound.effect.isPlaying.return_value = False
+        self.assertFalse(sound.play())
+        sound.effect.play.assert_not_called()
+        self.assertTrue(sound.play(preview=True))
+        sound.effect.setVolume.assert_called_with(0.35)
+        sound.effect.play.assert_called_once()
 
-        # 恢复配置里的默认 2x
-        ctrl.change_pet_scale(2)
-        print(f"  OK: 状态机全流程通过，视觉质检图已输出到 {out_png}")
-    finally:
-        ctrl.cleanup()
+    def test_models(self):
+        detector = p.HybridPostureDetector()
+        try:
+            self.assertTrue(detector.has_pose_engine)
+            self.assertIsNone(detector.detect(np.zeros((480, 640, 3), dtype=np.uint8)))
+        finally:
+            detector.close()
+
+    def test_pipeline(self):
+        w = p.PostureWorker(
+            dict(profile=None, sensitivity="medium", auto_pause_fullscreen=True), Mock()
+        )
+        w._stats.summary_text.return_value = "ok"
+        failures = []
+        profiles = []
+        frames = []
+        opens = []
+        rows = []
+        w.error_occurred.connect(failures.append)
+        w.profile_updated.connect(profiles.append)
+        w.frame_ready.connect(lambda q: frames.append(q.width()))
+        w.metrics_ready.connect(rows.append)
+        w._open_camera = lambda _: opens.append(t) or Mock()
+        w._read_fresh_frame = lambda *a, **k: np.zeros((240, 320, 3), dtype=np.uint8)
+        w.set_preview_enabled(True)
+        t = 100.0
+        w._snooze_until = 101
+
+        def advance(timeout):
+            nonlocal t
+            t += 0.2
+            if t > 103 and not w._calibrating and not profiles:
+                w.calibrate()
+            if t > 115:
+                w.stop()
+
+        w._wake_event.wait = advance
+        with (
+            patch.object(p, "HybridPostureDetector") as model,
+            patch.object(p, "time") as clock,
+            patch.object(p, "is_fullscreen_app_active", side_effect=lambda: t < 102),
+        ):
+            model.return_value.detect.return_value = dict(face=face, pose=pose)
+            clock.monotonic.side_effect = lambda: t
+            w.run()
+        self.assertFalse(failures, failures)
+        self.assertEqual(len(opens), 1)
+        self.assertGreaterEqual(opens[0], 102)
+        self.assertTrue(c.valid(profiles[0]))
+        self.assertEqual(frames[-1], 320)
+        self.assertTrue(rows[-1]["good"])
+
+    def test_panel(self):
+        v = ui.DebugPreviewWindow()
+        v.record.setChecked(False)
+        v.show()
         app.processEvents()
-
-
-def main() -> None:
-    app = QApplication(sys.argv)
-    run_logic_tests()
-    qa_out = PROJECT_DIR / "tests" / "xiaoju_v2_qa.png"
-    run_ui_and_visual_qa(app, qa_out)
-    print("\nALL CHECKS PASSED!")
+        r = c.Monitor(profile)
+        info = r.step(m(tilt=9, size=0.24), 0, "medium", {})
+        v.display(info)
+        self.assertTrue(v.rows["tilt"][3].property("over"))
+        self.assertEqual(v.rows["near"][1].text(), "20.0%")
+        if os.environ.get("XIAOJU_TEST_SCREEN"):
+            v.grab().save(os.environ["XIAOJU_TEST_SCREEN"])
+        with patch.object(ui, "LOG") as path:
+            path.exists.return_value = False
+            v.record.setChecked(True)
+            v.mark("漏报")
+            entry = json.loads(
+                path.open.return_value.__enter__.return_value.write.call_args.args[0]
+            )
+            self.assertEqual(entry["tag"], "漏报")
+            self.assertNotIn("frame", entry)
+        v.close()
 
 
 if __name__ == "__main__":
-    main()
+    unittest.main(verbosity=2)
